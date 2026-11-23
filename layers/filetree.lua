@@ -242,7 +242,16 @@ function L.settings()
 	local wrap = require("LYRD.layers.commands").wrap
 	commands.implement("*", {
 		{ cmd.LYRDViewFileTree, ":NvimTreeFindFileToggle" },
-		{ cmd.LYRDViewFileExplorer, wrap(require("tfm").open) },
+		{
+			cmd.LYRDViewFileExplorer,
+			wrap(function()
+				-- Special buffers (ministarter, terminals, ...) have non-path names that
+				-- would be handed to yazi as the path to focus; fall back to the cwd.
+				local name = vim.api.nvim_buf_get_name(0)
+				local path = (vim.bo.buftype == "" and name ~= "" and vim.uv.fs_stat(name)) and name or vim.uv.cwd()
+				require("tfm").open(path)
+			end),
+		},
 		{ cmd.LYRDViewFileExplorerAlt, wrap(require("oil").toggle_float) },
 	})
 end
