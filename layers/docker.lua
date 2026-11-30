@@ -17,6 +17,27 @@ local declarative_layer = require("LYRD.shared.declarative_layer")
 --- @field [number] string
 --- @field [string] LYRD.DockerComposeCommandSpec
 
+--- Builds a sidebar node action that runs `docker compose -p <project> <parts...> <service>`.
+--- @param name string Action description and task name
+--- @param parts string[] Compose subcommand and flags placed before the service name
+local function docker_service_action(name, parts)
+	return {
+		desc = name,
+		action = function(n)
+			local args = { "compose", "-p", n.project }
+			vim.list_extend(args, parts)
+			table.insert(args, n.service)
+			return {
+				cmd = "docker",
+				args = args,
+				cwd = n.cwd,
+				task_name = name,
+				mode = "background", -- or "interactive" for a terminal
+			}
+		end,
+	}
+end
+
 --- @type table|LYRD.shared.setup.DeclarativeLayer
 local L = {
 	name = "Docker Containers and Compose",
@@ -27,6 +48,11 @@ local L = {
 			opts = {
 				runner = "overseer",
 				sidebar = {
+					node_actions = {
+						service = {
+							X = docker_service_action("Recreate service", { "up", "-d", "--force-recreate" }),
+						},
+					},
 					hide_panel_on_run = {
 						start = false,
 						stop = false,
