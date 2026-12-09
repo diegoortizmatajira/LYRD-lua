@@ -12,15 +12,19 @@ local ai_providers = {
 ---@class LYRD.layer.AIDev: LYRD.shared.setup.Module
 local L = {
 	name = "AI Assistance",
-	avante_provider = ai_providers.COPILOT,
+	--- Headless CLI used for one-shot generation. The prompt is appended as the last argument
+	--- and the text to process is sent through stdin.
+	ai_cli = { "claude", "-p" },
 	completion_provider = ai_providers.COPILOT,
 	documentation_prompt = [[
-	Ensure the current element is well documented by generating or updating its
-	documentation annotations to reflect the current code. Do not add or modify
-	child elements documentation.
+	The input is a single code element. Ensure it is well documented by generating or
+	updating its documentation annotations to reflect the current code. Do not add or
+	modify child elements documentation. Do not change the code itself. Reply with the
+	complete updated element only: no explanations and no markdown code fences.
 	]],
 	commit_message_prompt = [[
-Generate a concise git commit message from the diff below.
+Generate a concise git commit message from the diff provided as input. Reply with the
+message only: no explanations and no markdown code fences.
 
 Format:
 <type>: <optional issue reference> <summary in imperative mood, max 72 chars>
@@ -49,22 +53,31 @@ Rules:
 ]],
 }
 
-local function avante_dependencies()
-	local result = {
-		"nvim-lua/plenary.nvim",
-		"muniftanjim/nui.nvim",
-		--- The below dependencies are optional,
-		"nvim-telescope/telescope.nvim", -- for file_selector provider telescope
-		"hrsh7th/nvim-cmp", -- autocompletion for avante commands and mentions
-		"nvim-tree/nvim-web-devicons", -- or echasnovski/mini.icons
-		"HakonHarnes/img-clip.nvim",
-		"MeanderingProgrammer/render-markdown.nvim",
-		{ "ColinKennedy/mega.cmdparse", dependencies = { "ColinKennedy/mega.logging" } },
-	}
-	if L.avante_provider == ai_providers.COPILOT then
-		table.insert(result, "zbirenbaum/copilot.lua")
+--- Runs the configured AI CLI headlessly and returns its output through a callback.
+---@param prompt string Instructions for the model
+---@param input string Text to process (sent through stdin)
+---@param on_done fun(output: string) Called on the main loop with the cleaned output
+local function run_ai(prompt, input, on_done)
+	local command = vim.list_extend(vim.deepcopy(L.ai_cli), { prompt })
+	if vim.fn.executable(command[1]) ~= 1 then
+		vim.notify(command[1] .. " is not available in PATH", vim.log.levels.ERROR)
+		return
 	end
-	return result
+	vim.system(command, { text = true, stdin = input }, function(result)
+		vim.schedule(function()
+			if result.code ~= 0 then
+				vim.notify(
+					("AI request failed (%d): %s"):format(result.code, vim.trim(result.stderr or "")),
+					vim.log.levels.ERROR
+				)
+				return
+			end
+			local output = vim.trim(result.stdout or "")
+			-- Strip a wrapping markdown code fence, if the model added one
+			local inner = output:match("^```[^\n]*\n(.*)\n```$")
+			on_done(inner or output)
+		end)
+	end)
 end
 
 local function sidekick_nvim_env()
@@ -124,71 +137,32 @@ local function generate_documentation()
 		vim.notify("No documentable element found at cursor", vim.log.levels.WARN)
 		return
 	end
-	require("avante.api").edit(L.documentation_prompt, start_line, end_line)
-end
-
---- Finds the Neogit status panel window, if open.
----@return integer|nil winid
-local function find_neogit_status_win()
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		local buf = vim.api.nvim_win_get_buf(win)
-		if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "NeogitStatus" then
-			return win
+	local buf = vim.api.nvim_get_current_buf()
+	local lines = vim.api.nvim_buf_get_lines(buf, start_line - 1, end_line, false)
+	vim.notify("Generating documentation...", vim.log.levels.INFO)
+	run_ai(L.documentation_prompt, table.concat(lines, "\n"), function(output)
+		if output == "" or not vim.api.nvim_buf_is_valid(buf) then
+			return
 		end
-	end
+		vim.api.nvim_buf_set_lines(buf, start_line - 1, end_line, false, vim.split(output, "\n"))
+	end)
 end
 
---- Generates a commit message by injecting the staged diff into the current buffer and invoking Avante edit.
+--- Generates a commit message from the staged diff and inserts it at the top of the current buffer.
 local function generate_commit_message()
 	local diff = vim.fn.system("git diff --cached")
 	if vim.v.shell_error ~= 0 or diff == "" then
 		vim.notify("No staged changes found. Stage your changes first.", vim.log.levels.WARN)
 		return
 	end
-	local lines = vim.split(diff, "\n")
-	local diff_line_count = #lines
-	local commit_win = vim.api.nvim_get_current_win()
-	vim.api.nvim_buf_set_lines(0, 0, 0, false, lines)
-	require("avante.api").edit(L.commit_message_prompt, 1, diff_line_count)
-	-- Avante's PromptInput floating window corrupts Neovim's prevwin chain.
-	-- When the commit editor later closes on Submit, Neovim can't find its way
-	-- back to the Neogit status panel. Fix both hops of the chain:
-	-- 1. After PromptInput closes: restore focus to commit editor with correct prevwin
-	-- 2. After commit editor closes: ensure focus lands on Neogit status panel
-	local prompt_buf = vim.api.nvim_get_current_buf()
-	if vim.api.nvim_buf_is_valid(prompt_buf) and vim.bo[prompt_buf].filetype == "AvantePromptInput" then
-		vim.api.nvim_create_autocmd("BufDelete", {
-			buffer = prompt_buf,
-			once = true,
-			callback = function()
-				vim.schedule(function()
-					if not vim.api.nvim_win_is_valid(commit_win) then
-						return
-					end
-					-- Restore prevwin chain: briefly visit status panel, then return to commit editor.
-					-- This makes Neovim's prevwin for the commit editor point to the status panel.
-					local status_win = find_neogit_status_win()
-					if status_win and vim.api.nvim_win_is_valid(status_win) then
-						vim.api.nvim_set_current_win(status_win)
-					end
-					vim.api.nvim_set_current_win(commit_win)
-				end)
-			end,
-		})
-	end
-	-- Fallback: when the commit editor window closes, explicitly focus the status panel.
-	vim.api.nvim_create_autocmd("WinClosed", {
-		pattern = tostring(commit_win),
-		once = true,
-		callback = function()
-			vim.schedule(function()
-				local status_win = find_neogit_status_win()
-				if status_win and vim.api.nvim_win_is_valid(status_win) then
-					vim.api.nvim_set_current_win(status_win)
-				end
-			end)
-		end,
-	})
+	local buf = vim.api.nvim_get_current_buf()
+	vim.notify("Generating commit message...", vim.log.levels.INFO)
+	run_ai(L.commit_message_prompt, diff, function(output)
+		if output == "" or not vim.api.nvim_buf_is_valid(buf) then
+			return
+		end
+		vim.api.nvim_buf_set_lines(buf, 0, 0, false, vim.split(output, "\n"))
+	end)
 end
 
 function L.plugins()
@@ -196,8 +170,8 @@ function L.plugins()
 
 		{
 			"zbirenbaum/copilot.lua",
-			--- Gets loaded if either avante or completion provider is copilot
-			enabled = L.avante_provider == ai_providers.COPILOT or L.completion_provider == ai_providers.COPILOT,
+			--- Only gets loaded if completion provider is copilot
+			enabled = L.completion_provider == ai_providers.COPILOT,
 			opts = {
 				suggestion = {
 					enabled = true,
@@ -274,31 +248,6 @@ function L.plugins()
 			},
 		},
 		{
-			"yetone/avante.nvim",
-			lazy = false,
-			-- Set this to "*" to always pull the latest release version,
-			-- or set it to false to update to the latest code changes.
-			version = false,
-			opts = {
-				provider = L.avante_provider,
-				auto_suggestions_provider = L.avante_provider,
-				mapping = {
-					ask = false,
-					edit = false,
-				},
-				behaviour = {
-					-- Whether to automatically add the current file when opening a new chat. Default to true.
-					auto_set_keymaps = false,
-					auto_add_current_file = true,
-					auto_approve_tool_permissions = false, -- Default: auto-approve all tools (no prompts)
-				},
-			},
-			-- if you want to build from source then do `make BUILD_FROM_SOURCE=true`
-			build = "make",
-			-- build = "powershell -ExecutionPolicy Bypass -File Build.ps1 -BuildFromSource false" -- for windows
-			dependencies = avante_dependencies(),
-		},
-		{
 			"folke/sidekick.nvim",
 			opts = {
 				-- add any options here
@@ -352,14 +301,14 @@ function L.settings()
 		{ cmd.LYRDAIGenerateDocumentation, generate_commit_message },
 	})
 	commands.implement("*", {
-		{ cmd.LYRDSmartCoder, ":AvanteEdit" },
+		{ cmd.LYRDSmartCoder, ":Sidekick cli prompt" },
 		{ cmd.LYRDAIGenerateDocumentation, generate_documentation },
 		{ cmd.LYRDAIAssistant, ":Sidekick cli toggle" },
 		{ cmd.LYRDAICli, ":Sidekick cli toggle" },
 		{ cmd.LYRDAICliSelect, ":Sidekick cli select" },
 		{ cmd.LYRDAICliPrompt, ":Sidekick cli prompt" },
-		{ cmd.LYRDAIAsk, ":AvanteAsk" },
-		{ cmd.LYRDAIEdit, ":AvanteEdit" },
+		{ cmd.LYRDAIAsk, ":Sidekick cli prompt" },
+		{ cmd.LYRDAIEdit, ":Sidekick cli prompt" },
 	})
 end
 

@@ -9,9 +9,9 @@ local L = {
 		{
 			"MeanderingProgrammer/render-markdown.nvim",
 			main = "render-markdown",
-			ft = { "markdown", "Avante", "codecompanion" },
+			ft = { "markdown", "codecompanion" },
 			opts = {
-				file_types = { "markdown", "Avante", "codecompanion" },
+				file_types = { "markdown", "codecompanion" },
 				completions = {
 					lsp = {
 						enabled = true,
